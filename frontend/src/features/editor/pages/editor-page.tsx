@@ -7,6 +7,7 @@ import {
   CircleDashed,
   ChevronDown,
   ChevronRight,
+  Clipboard,
   FileImage,
   FileSpreadsheet,
   LoaderCircle,
@@ -20,6 +21,7 @@ import {
   Sparkles,
   Trash2,
   Wand2,
+  X,
 } from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { chapterCitationsQuery, projectCitationsQuery } from '@/features/editor/services/citations.service'
@@ -34,6 +36,8 @@ import { createSection, deleteSection, updateSection } from '@/shared/services/c
 import { createReference } from '@/shared/services/reference.service'
 import { createTabularElement, deleteTabularElement } from '@/shared/services/table.service'
 import { projectsQuery } from '@/features/projects/services/projects.service'
+import { analyzeChapterDiagnostic, suggestSelectionImprovements } from '@/shared/services/ai.service'
+import { ApiClientError } from '@/shared/services/api-client'
 import { updateChapterContent } from '@/shared/services/chapter.service'
 import { isProjectNotFoundError, updateProject } from '@/shared/services/project.service'
 import { countWords } from '@/shared/utils/domain-logic'
@@ -64,7 +68,7 @@ import {
 } from '@/shared/ui/select'
 import { Textarea } from '@/shared/ui/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/shared/ui/tooltip'
-import type { Chapter, Citation, CitationDisplayMode, CitationType, Figure, Reference, TabularElement, TabularElementKind } from '@/shared/types/contracts'
+import type { Chapter, ChapterDiagnostic, Citation, CitationDisplayMode, CitationType, Figure, Reference, SelectionSuggestion, TabularElement, TabularElementKind } from '@/shared/types/contracts'
 
 const responses: Record<string, string> = {
   improve:
@@ -141,6 +145,11 @@ type CrossReferenceRenderItem = {
   label: string
   tooltip: string
 }
+type EditorSelectionSnapshot = {
+  selectedText: string
+  start: number
+  end: number
+}
 type SectionFormState = {
   title: string
   sectionOrder: string
@@ -199,6 +208,8 @@ const defaultSectionFormState: SectionFormState = {
   title: '',
   sectionOrder: '',
 }
+const minimumSelectionSuggestionLength = 12
+const selectionContextWindow = 240
 
 function isChapterNode(nodeId: EditorNodeId) {
   return nodeId.startsWith('chapter:')
@@ -1072,6 +1083,52 @@ function getTextLastEditedLabel(saveState: 'idle' | 'saving' | 'saved', isDirty:
   return 'Sem alterações pendentes nesta sessão'
 }
 
+function getDiagnosticScoreTone(score: number) {
+  if (score >= 90) return 'bg-emerald-500'
+  if (score >= 70) return 'bg-amber-500'
+  return 'bg-red-500'
+}
+
+function getDiagnosticScoreTextTone(score: number) {
+  if (score >= 90) return 'text-emerald-700'
+  if (score >= 70) return 'text-amber-700'
+  return 'text-red-700'
+}
+
+function getChapterDiagnosticErrorMessage(error: unknown) {
+  if (error instanceof ApiClientError) {
+    if (error.status === 404) return 'Projeto ou capítulo não encontrado.'
+    if (error.status === 400) return error.message
+    if (error.status === 429 || /quota|limite/i.test(error.message)) return 'Limite diário atingido'
+  }
+
+  if (error instanceof Error && /quota|limite/i.test(error.message)) return 'Limite diário atingido'
+  return error instanceof Error ? error.message : 'Não foi possível analisar o capítulo.'
+}
+
+function getSelectionSuggestionErrorMessage(error: unknown) {
+  if (error instanceof ApiClientError) {
+    if (error.status === 404) return 'Projeto ou capítulo não encontrado.'
+    if (error.status === 400) return error.message
+    if (error.status === 429 || /quota|limite/i.test(error.message)) return 'Limite diário atingido'
+  }
+
+  if (error instanceof Error && /quota|limite/i.test(error.message)) return 'Limite diário atingido'
+  return error instanceof Error ? error.message : 'Não foi possível gerar sugestões para o trecho.'
+}
+
+function getSelectionSeverityLabel(severity: 'low' | 'medium' | 'high') {
+  if (severity === 'high') return 'Alta'
+  if (severity === 'medium') return 'Média'
+  return 'Baixa'
+}
+
+function getSelectionSeverityClassName(severity: 'low' | 'medium' | 'high') {
+  if (severity === 'high') return 'border-red-200 bg-red-50 text-red-700'
+  if (severity === 'medium') return 'border-amber-200 bg-amber-50 text-amber-700'
+  return 'border-emerald-200 bg-emerald-50 text-emerald-700'
+}
+
 function compactAlertTitle(alertId: string) {
   switch (alertId) {
     case 'length':
@@ -1238,6 +1295,16 @@ export function EditorPage() {
   const [abstractFeedback, setAbstractFeedback] = useState<{ tone: 'success' | 'error'; message: string } | null>(null)
   const [aiOpen, setAiOpen] = useState(true)
   const [aiText, setAiText] = useState('Selecione uma ação para gerar revisão textual mockada.')
+  const [chapterDiagnostic, setChapterDiagnostic] = useState<ChapterDiagnostic | null>(null)
+  const [chapterDiagnosticOpen, setChapterDiagnosticOpen] = useState(false)
+  const [chapterDiagnosticLoading, setChapterDiagnosticLoading] = useState(false)
+  const [chapterDiagnosticToast, setChapterDiagnosticToast] = useState<string | null>(null)
+  const [editorSelection, setEditorSelection] = useState<EditorSelectionSnapshot | null>(null)
+  const [selectionSuggestion, setSelectionSuggestion] = useState<SelectionSuggestion | null>(null)
+  const [selectionSuggestionOpen, setSelectionSuggestionOpen] = useState(false)
+  const [selectionSuggestionLoading, setSelectionSuggestionLoading] = useState(false)
+  const [selectionSuggestionToast, setSelectionSuggestionToast] = useState<string | null>(null)
+  const [copiedSelectionSuggestionId, setCopiedSelectionSuggestionId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle')
   const [citationDialogOpen, setCitationDialogOpen] = useState(false)
@@ -1972,8 +2039,37 @@ export function EditorPage() {
       setSectionSaving(false)
       setSectionTitleDraft(selectedChapter.title)
       setSectionTitleSaving(false)
+      setChapterDiagnostic(null)
+      setChapterDiagnosticOpen(false)
+      setChapterDiagnosticToast(null)
+      setEditorSelection(null)
+      setSelectionSuggestion(null)
+      setSelectionSuggestionOpen(false)
+      setSelectionSuggestionToast(null)
+      setCopiedSelectionSuggestionId(null)
     }
   }, [selectedChapter])
+
+  useEffect(() => {
+    if (!chapterDiagnosticToast) return
+
+    const timeoutId = window.setTimeout(() => setChapterDiagnosticToast(null), 4200)
+    return () => window.clearTimeout(timeoutId)
+  }, [chapterDiagnosticToast])
+
+  useEffect(() => {
+    if (!selectionSuggestionToast) return
+
+    const timeoutId = window.setTimeout(() => setSelectionSuggestionToast(null), 4200)
+    return () => window.clearTimeout(timeoutId)
+  }, [selectionSuggestionToast])
+
+  useEffect(() => {
+    if (!copiedSelectionSuggestionId) return
+
+    const timeoutId = window.setTimeout(() => setCopiedSelectionSuggestionId(null), 1800)
+    return () => window.clearTimeout(timeoutId)
+  }, [copiedSelectionSuggestionId])
 
   useEffect(() => {
     if (!referencesListQuery.data?.length) return
@@ -2308,6 +2404,74 @@ export function EditorPage() {
     await invalidateEditorQueries(queryClient, projectId, selectedChapter.id)
     setSaving(false)
     setSaveState('saved')
+  }
+
+  async function handleAnalyzeChapter() {
+    if (!selectedChapter || chapterDiagnosticLoading) return
+
+    setChapterDiagnosticLoading(true)
+    setChapterDiagnosticToast(null)
+
+    try {
+      const diagnostic = await analyzeChapterDiagnostic(projectId, selectedChapter.id)
+      setChapterDiagnostic(diagnostic)
+      setChapterDiagnosticOpen(true)
+    } catch (error) {
+      setChapterDiagnosticToast(getChapterDiagnosticErrorMessage(error))
+    } finally {
+      setChapterDiagnosticLoading(false)
+    }
+  }
+
+  async function handleSuggestSelection() {
+    if (!selectedChapter || !editorSelection || selectionSuggestionLoading) return
+
+    const selectedText = editorSelection.selectedText.trim()
+    if (selectedText.length < minimumSelectionSuggestionLength) {
+      setSelectionSuggestionToast('Seleção muito curta para gerar sugestões.')
+      return
+    }
+
+    const draft = latestContentRef.current
+    const selectionStart = Math.max(0, Math.min(editorSelection.start, draft.length))
+    const selectionEnd = Math.max(selectionStart, Math.min(editorSelection.end, draft.length))
+
+    setSelectionSuggestionLoading(true)
+    setSelectionSuggestionToast(null)
+
+    try {
+      const suggestion = await suggestSelectionImprovements(projectId, selectedChapter.id, {
+        selectedText,
+        selectionContextBefore: draft.slice(Math.max(0, selectionStart - selectionContextWindow), selectionStart),
+        selectionContextAfter: draft.slice(selectionEnd, Math.min(draft.length, selectionEnd + selectionContextWindow)),
+      })
+      setSelectionSuggestion(suggestion)
+      setSelectionSuggestionOpen(true)
+    } catch (error) {
+      setSelectionSuggestionToast(getSelectionSuggestionErrorMessage(error))
+    } finally {
+      setSelectionSuggestionLoading(false)
+    }
+  }
+
+  async function copySelectionSuggestion(issueId: string, suggestion: string) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(suggestion)
+      } else {
+        const textarea = document.createElement('textarea')
+        textarea.value = suggestion
+        textarea.setAttribute('readonly', 'true')
+        textarea.className = 'fixed -left-[9999px] top-0'
+        document.body.append(textarea)
+        textarea.select()
+        document.execCommand('copy')
+        textarea.remove()
+      }
+      setCopiedSelectionSuggestionId(issueId)
+    } catch {
+      setSelectionSuggestionToast('Não foi possível copiar a sugestão.')
+    }
   }
 
   function updateCitationForm<K extends keyof CitationFormState>(field: K, value: CitationFormState[K]) {
@@ -3056,10 +3220,30 @@ export function EditorPage() {
               </Button>
             ) : null}
             {isChapterView ? (
-              <Button variant="outline" onClick={() => void handleManualChapterSave()} disabled={saving}>
-                <Save className="h-4 w-4" />
-                {saving ? 'Salvando...' : 'Salvar'}
-              </Button>
+              <>
+                {editorSelection?.selectedText.trim() ? (
+                  <Button variant="outline" onClick={() => void handleSuggestSelection()} disabled={selectionSuggestionLoading}>
+                    {selectionSuggestionLoading ? (
+                      <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Wand2 className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {selectionSuggestionLoading ? 'Gerando...' : 'Sugerir melhorias'}
+                  </Button>
+                ) : null}
+                <Button variant="outline" onClick={() => void handleAnalyzeChapter()} disabled={chapterDiagnosticLoading}>
+                  {chapterDiagnosticLoading ? (
+                    <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  {chapterDiagnosticLoading ? 'Analisando...' : 'Analisar capítulo'}
+                </Button>
+                <Button variant="outline" onClick={() => void handleManualChapterSave()} disabled={saving}>
+                  <Save className="h-4 w-4" />
+                  {saving ? 'Salvando...' : 'Salvar'}
+                </Button>
+              </>
             ) : null}
             <Button variant="outline" size="icon" onClick={() => setAiOpen((current) => !current)}>
               {aiOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
@@ -3507,6 +3691,7 @@ export function EditorPage() {
                                 setContent(nextValue)
                                 latestContentRef.current = nextValue
                               }}
+                              onSelectionChange={setEditorSelection}
                               placeholder="Escreva o capítulo com clareza, argumento e apoio bibliográfico."
                             />
                           </div>
@@ -3943,6 +4128,163 @@ export function EditorPage() {
             </div>
           ) : null}
         </div>
+
+        {chapterDiagnosticToast ? (
+          <div
+            role="status"
+            className="fixed right-6 top-24 z-50 max-w-[360px] rounded-xl border border-destructive/20 bg-white px-4 py-3 text-sm font-medium text-destructive shadow-lg"
+          >
+            {chapterDiagnosticToast}
+          </div>
+        ) : null}
+
+        {chapterDiagnosticOpen && chapterDiagnostic ? (
+          <aside
+            aria-labelledby="chapter-diagnostic-title"
+            className="fixed bottom-0 right-0 top-0 z-40 flex w-full max-w-[420px] flex-col border-l border-border/70 bg-white shadow-[0_24px_80px_rgba(15,23,42,0.18)]"
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-border/70 px-5 py-5">
+              <div>
+                <p className="type-meta uppercase tracking-[0.18em] text-primary">Chapter Diagnostic</p>
+                <h2 id="chapter-diagnostic-title" className="mt-1 text-xl font-semibold tracking-[-0.01em] text-foreground">
+                  Diagnóstico do capítulo
+                </h2>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Fechar diagnóstico do capítulo"
+                onClick={() => setChapterDiagnosticOpen(false)}
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+
+            <ScrollArea className="min-h-0 flex-1">
+              <div className="space-y-4 px-5 py-5">
+                <div className="rounded-lg border border-border/70 bg-muted/20 px-4 py-4">
+                  <div className="flex items-end justify-between gap-4">
+                    <p className="text-sm font-medium text-foreground">Score Geral</p>
+                    <p className={`text-2xl font-semibold ${getDiagnosticScoreTextTone(chapterDiagnostic.score)}`}>
+                      {chapterDiagnostic.score}/100
+                    </p>
+                  </div>
+                  <div className="mt-4 h-2.5 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className={`h-full rounded-full ${getDiagnosticScoreTone(chapterDiagnostic.score)}`}
+                      style={{ width: `${chapterDiagnostic.score}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-3">
+                  {chapterDiagnostic.metrics.map((metric) => (
+                    <div key={metric.key} className="rounded-lg border border-border/70 bg-white px-4 py-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-sm font-medium text-foreground">{metric.label}</p>
+                        <p className="text-sm font-semibold text-foreground">{metric.score}/100</p>
+                      </div>
+                      <div className="mt-3 h-2 overflow-hidden rounded-full bg-muted">
+                        <div
+                          className={`h-full rounded-full ${getDiagnosticScoreTone(metric.score)}`}
+                          style={{ width: `${metric.score}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <DiagnosticListCard title="✓ Pontos fortes" items={chapterDiagnostic.strengths} emptyLabel="Nenhum ponto forte retornado." />
+                <DiagnosticListCard title="⚠ Pontos a melhorar" items={chapterDiagnostic.weaknesses} emptyLabel="Nenhum ponto a melhorar retornado." />
+                <DiagnosticListCard title="💡 Sugestões" items={chapterDiagnostic.suggestions} emptyLabel="Nenhuma sugestão retornada." />
+              </div>
+            </ScrollArea>
+          </aside>
+        ) : null}
+
+        {selectionSuggestionToast ? (
+          <div
+            role="status"
+            className="fixed right-6 top-24 z-50 max-w-[360px] rounded-xl border border-destructive/20 bg-white px-4 py-3 text-sm font-medium text-destructive shadow-lg"
+          >
+            {selectionSuggestionToast}
+          </div>
+        ) : null}
+
+        {selectionSuggestionOpen && selectionSuggestion ? (
+          <aside
+            aria-labelledby="selection-suggestion-title"
+            className="fixed bottom-0 right-0 top-0 z-40 flex w-full max-w-[420px] flex-col border-l border-border/70 bg-white shadow-[0_24px_80px_rgba(15,23,42,0.18)]"
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-border/70 px-5 py-5">
+              <div>
+                <p className="type-meta uppercase tracking-[0.18em] text-primary">Sugestões IA</p>
+                <h2 id="selection-suggestion-title" className="mt-1 text-xl font-semibold tracking-[-0.01em] text-foreground">
+                  Sugestões para o trecho
+                </h2>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Fechar sugestões para o trecho"
+                onClick={() => setSelectionSuggestionOpen(false)}
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+
+            <ScrollArea className="min-h-0 flex-1">
+              <div className="space-y-4 px-5 py-5">
+                <div className="rounded-lg border border-border/70 bg-muted/20 px-4 py-4">
+                  <p className="text-sm font-semibold text-foreground">Resumo</p>
+                  <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                    {selectionSuggestion.summary || 'A IA retornou sugestões pontuais para o trecho selecionado.'}
+                  </p>
+                </div>
+
+                <div className="space-y-3">
+                  {selectionSuggestion.issues.length > 0 ? selectionSuggestion.issues.map((issue) => (
+                    <div key={issue.id} className="rounded-lg border border-border/70 bg-white px-4 py-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <p className="text-sm font-semibold text-foreground">{issue.type}</p>
+                          <span className={`mt-2 inline-flex rounded-full border px-2 py-0.5 text-xs font-medium ${getSelectionSeverityClassName(issue.severity)}`}>
+                            Severidade {getSelectionSeverityLabel(issue.severity)}
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void copySelectionSuggestion(issue.id, issue.suggestion)}
+                        >
+                          <Clipboard className="h-4 w-4" />
+                          {copiedSelectionSuggestionId === issue.id ? 'Copiado' : 'Copiar'}
+                        </Button>
+                      </div>
+                      <div className="mt-4 space-y-3">
+                        <div>
+                          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-muted-foreground">Comentário</p>
+                          <p className="mt-1 text-sm leading-6 text-muted-foreground">{issue.comment}</p>
+                        </div>
+                        <div>
+                          <p className="text-xs font-semibold uppercase tracking-[0.16em] text-muted-foreground">Sugestão</p>
+                          <p className="mt-1 text-sm leading-6 text-foreground">{issue.suggestion}</p>
+                        </div>
+                      </div>
+                    </div>
+                  )) : (
+                    <div className="rounded-lg border border-border/70 bg-white px-4 py-4">
+                      <p className="text-sm leading-6 text-muted-foreground">Nenhuma issue retornada para o trecho selecionado.</p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </ScrollArea>
+          </aside>
+        ) : null}
 
         <Dialog open={figureDialogOpen} onOpenChange={setFigureDialogOpen}>
           <DialogContent className="max-w-xl rounded-[28px] border-border/70 bg-[linear-gradient(180deg,rgba(255,255,255,0.99),rgba(249,250,252,0.98))] p-0 shadow-[0_24px_80px_rgba(15,23,42,0.18)]">
@@ -4694,8 +5036,9 @@ const ChapterContentEditor = forwardRef<ChapterEditorHandle, {
   tabularElementsMap: Map<string, TabularElement>
   crossReferencesMap: Map<string, CrossReferenceRenderItem>
   onChange: (value: string) => void
+  onSelectionChange?: (selection: EditorSelectionSnapshot | null) => void
   placeholder: string
-}>(({ value, citationsMap, figuresMap, tabularElementsMap, crossReferencesMap, onChange, placeholder }, ref) => {
+}>(({ value, citationsMap, figuresMap, tabularElementsMap, crossReferencesMap, onChange, onSelectionChange, placeholder }, ref) => {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const rawValueRef = useRef(value)
   const lastSelectionRef = useRef<{ start: number; end: number } | null>(null)
@@ -4752,21 +5095,37 @@ const ChapterContentEditor = forwardRef<ChapterEditorHandle, {
     const updateSelectionSnapshot = () => {
       const root = rootRef.current
       const selection = window.getSelection()
-      if (!root || !selection || selection.rangeCount === 0) return
-      if (!root.contains(selection.anchorNode) || !root.contains(selection.focusNode)) return
+      if (!root || !selection || selection.rangeCount === 0) {
+        onSelectionChange?.(null)
+        return
+      }
+      if (!root.contains(selection.anchorNode) || !root.contains(selection.focusNode)) {
+        return
+      }
 
       const range = selection.getRangeAt(0)
+      const start = getSerializedOffset(root, range.startContainer, range.startOffset)
+      const end = getSerializedOffset(root, range.endContainer, range.endOffset)
       lastSelectionRef.current = {
-        start: getSerializedOffset(root, range.startContainer, range.startOffset),
-        end: getSerializedOffset(root, range.endContainer, range.endOffset),
+        start,
+        end,
       }
+      if (selection.isCollapsed) {
+        onSelectionChange?.(null)
+        return
+      }
+      onSelectionChange?.({
+        selectedText: selection.toString(),
+        start,
+        end,
+      })
     }
 
     document.addEventListener('selectionchange', updateSelectionSnapshot)
     return () => {
       document.removeEventListener('selectionchange', updateSelectionSnapshot)
     }
-  }, [])
+  }, [onSelectionChange])
 
   useImperativeHandle(ref, () => ({
     focusAtEnd() {
@@ -5238,6 +5597,25 @@ function ReferenceSummaryCard({
       <p className="text-sm font-medium text-foreground">{title}</p>
       <p className="mt-1 text-lg font-semibold text-foreground">{value}</p>
       <p className="mt-2 text-sm leading-6 text-muted-foreground">{helper}</p>
+    </div>
+  )
+}
+
+function DiagnosticListCard({ title, items, emptyLabel }: { title: string; items: string[]; emptyLabel: string }) {
+  return (
+    <div className="rounded-lg border border-border/70 bg-white px-4 py-4">
+      <p className="text-sm font-semibold text-foreground">{title}</p>
+      {items.length > 0 ? (
+        <ul className="mt-3 space-y-2">
+          {items.map((item, index) => (
+            <li key={`${title}-${index}`} className="text-sm leading-6 text-muted-foreground">
+              {item}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-3 text-sm leading-6 text-muted-foreground">{emptyLabel}</p>
+      )}
     </div>
   )
 }

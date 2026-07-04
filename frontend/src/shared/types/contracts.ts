@@ -193,6 +193,33 @@ export interface AiSuggestion {
   createdAt: Date
 }
 
+export interface ChapterDiagnosticMetric {
+  key: 'clarity' | 'academicLanguage' | 'coherence' | 'references' | 'structure'
+  label: string
+  score: number
+}
+
+export interface ChapterDiagnostic {
+  score: number
+  metrics: ChapterDiagnosticMetric[]
+  strengths: string[]
+  weaknesses: string[]
+  suggestions: string[]
+}
+
+export interface SelectionSuggestionIssue {
+  id: string
+  type: string
+  severity: 'low' | 'medium' | 'high'
+  comment: string
+  suggestion: string
+}
+
+export interface SelectionSuggestion {
+  summary: string
+  issues: SelectionSuggestionIssue[]
+}
+
 export interface ExportStatus {
   projectId: string
   format: ExportFormat

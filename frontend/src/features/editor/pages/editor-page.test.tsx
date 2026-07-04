@@ -4,8 +4,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as citationService from '@/shared/services/citation.service'
 import * as figureService from '@/shared/services/figure.service'
 import * as tableService from '@/shared/services/table.service'
+import * as aiService from '@/shared/services/ai.service'
 import { buildCitationAbntPreview, EditorPage, extractCitationIds, extractCrossReferenceTargets, extractFigureIds, extractQuadroIds, extractTableIds, validateTabularElementForm } from '@/features/editor/pages/editor-page'
 import { mockDb } from '@/shared/mocks/database'
+import { ApiClientError } from '@/shared/services/api-client'
+import { apiClient } from '@/shared/services/api-client'
 import { createSection, getChapter, updateChapterContent } from '@/shared/services/chapter.service'
 import { getChapterCitations } from '@/shared/services/citation.service'
 import { getReferences } from '@/shared/services/reference.service'
@@ -16,6 +19,7 @@ describe('editor page', () => {
 
   beforeEach(async () => {
     vi.restoreAllMocks()
+    window.getSelection()?.removeAllRanges()
     window.localStorage.clear()
     mockDb.citations.splice(0, mockDb.citations.length, {
       id: 'citation-1',
@@ -83,6 +87,23 @@ describe('editor page', () => {
     await updateChapterContent('chapter-2', '2.1 Inteligência Artificial na Educação\n\nA aplicação de Inteligência Artificial na educação não é um fenômeno recente. Desde os primeiros sistemas especialistas da década de 1970, pesquisadores exploram formas de utilizar a tecnologia para personalizar e otimizar o processo de ensino-aprendizagem.\n\n2.2 Sistemas de Tutoria Inteligente\n\nOs Sistemas de Tutoria Inteligente são ambientes computacionais projetados para simular o comportamento de um tutor humano, oferecendo instrução personalizada e feedback adaptativo aos estudantes.')
     await updateChapterContent('chapter-3', '')
   })
+
+  function selectEditorText(editor: HTMLElement, selectedText: string) {
+    const textNode = Array.from(editor.childNodes).find((node) => node.textContent?.includes(selectedText))
+    if (!textNode?.textContent) {
+      throw new Error(`Texto não encontrado no editor: ${selectedText}`)
+    }
+
+    const start = textNode.textContent.indexOf(selectedText)
+    const range = document.createRange()
+    range.setStart(textNode, start)
+    range.setEnd(textNode, start + selectedText.length)
+
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    document.dispatchEvent(new Event('selectionchange'))
+  }
 
   it('extrai ids de citações a partir dos marcadores no texto', () => {
     expect(extractCitationIds('Texto [[@CITE:citation-1]] e [[@CITE:abc-123]].')).toEqual(['citation-1', 'abc-123'])
@@ -179,6 +200,260 @@ describe('editor page', () => {
       expect(updatedChapter?.content).toBe('Texto salvo pelo teste de integração visual.')
       expect(updatedChapter?.wordCount).toBeGreaterThan(0)
     })
+  })
+
+  it('abre diagnóstico do capítulo com score, métricas, pontos fortes, fracos e sugestões', async () => {
+    const user = userEvent.setup()
+    const analyzeSpy = vi.spyOn(aiService, 'analyzeChapterDiagnostic').mockResolvedValue({
+      score: 84,
+      metrics: [
+        { key: 'clarity', label: 'Clareza', score: 88 },
+        { key: 'academicLanguage', label: 'Linguagem acadêmica', score: 79 },
+        { key: 'coherence', label: 'Coerência', score: 82 },
+        { key: 'references', label: 'Uso de referências', score: 72 },
+        { key: 'structure', label: 'Estrutura', score: 91 },
+      ],
+      strengths: ['Boa delimitação do tema.'],
+      weaknesses: ['Faltam transições entre parágrafos.'],
+      suggestions: ['Aproxime objetivo e problema no fechamento.'],
+    })
+
+    renderWithRouter([
+      { path: '/editor/:projectId', element: <EditorPage /> },
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    const analyzeButton = await screen.findByRole('button', { name: 'Analisar capítulo' })
+    await user.click(analyzeButton)
+
+    expect(analyzeSpy).toHaveBeenCalledWith('project-1', 'chapter-1')
+    expect(await screen.findByRole('heading', { name: 'Diagnóstico do capítulo' })).toBeInTheDocument()
+    expect(screen.getByText('Score Geral')).toBeInTheDocument()
+    expect(screen.getByText('84/100')).toBeInTheDocument()
+    expect(screen.getByText('Clareza')).toBeInTheDocument()
+    expect(screen.getByText('Linguagem acadêmica')).toBeInTheDocument()
+    expect(screen.getByText('Coerência')).toBeInTheDocument()
+    expect(screen.getByText('Uso de referências')).toBeInTheDocument()
+    expect(screen.getByText('Estrutura')).toBeInTheDocument()
+    expect(screen.getByText('✓ Pontos fortes')).toBeInTheDocument()
+    expect(screen.getByText('Boa delimitação do tema.')).toBeInTheDocument()
+    expect(screen.getByText('⚠ Pontos a melhorar')).toBeInTheDocument()
+    expect(screen.getByText('Faltam transições entre parágrafos.')).toBeInTheDocument()
+    expect(screen.getByText('💡 Sugestões')).toBeInTheDocument()
+    expect(screen.getByText('Aproxime objetivo e problema no fechamento.')).toBeInTheDocument()
+  })
+
+  it('desabilita apenas o botão de análise durante o loading', async () => {
+    const user = userEvent.setup()
+    let resolveDiagnostic: (value: Awaited<ReturnType<typeof aiService.analyzeChapterDiagnostic>>) => void = () => {}
+    vi.spyOn(aiService, 'analyzeChapterDiagnostic').mockReturnValue(new Promise((resolve) => {
+      resolveDiagnostic = resolve
+    }))
+
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    const analyzeButton = await screen.findByRole('button', { name: 'Analisar capítulo' })
+    await user.click(analyzeButton)
+
+    const loadingButton = screen.getByRole('button', { name: 'Analisando...' })
+    expect(loadingButton).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Salvar' })).not.toBeDisabled()
+
+    resolveDiagnostic({
+      score: 92,
+      metrics: [
+        { key: 'clarity', label: 'Clareza', score: 92 },
+        { key: 'academicLanguage', label: 'Linguagem acadêmica', score: 90 },
+        { key: 'coherence', label: 'Coerência', score: 91 },
+        { key: 'references', label: 'Uso de referências', score: 93 },
+        { key: 'structure', label: 'Estrutura', score: 94 },
+      ],
+      strengths: [],
+      weaknesses: [],
+      suggestions: [],
+    })
+
+    expect(await screen.findByRole('button', { name: 'Analisar capítulo' })).toBeEnabled()
+  })
+
+  it('exibe toast para erro 400 e quota no diagnóstico do capítulo', async () => {
+    const user = userEvent.setup()
+    const analyzeSpy = vi
+      .spyOn(aiService, 'analyzeChapterDiagnostic')
+      .mockRejectedValueOnce(new ApiClientError('Capítulo sem conteúdo suficiente', 400))
+      .mockRejectedValueOnce(new ApiClientError('Quota exceeded', 429))
+
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    await user.click(await screen.findByRole('button', { name: 'Analisar capítulo' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Capítulo sem conteúdo suficiente')
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Analisar capítulo' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: 'Analisar capítulo' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Limite diário atingido')
+    expect(analyzeSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('exibe mensagem amigável para erro 404 no diagnóstico do capítulo', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(aiService, 'analyzeChapterDiagnostic').mockRejectedValue(
+      new ApiClientError('Not found', 404),
+    )
+
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    await user.click(await screen.findByRole('button', { name: 'Analisar capítulo' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Projeto ou capítulo não encontrado.')
+  })
+
+  it('mostra o botão de sugerir melhorias quando há texto selecionado', async () => {
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    const editor = await screen.findByRole('textbox', { name: 'Editor do capítulo' })
+    selectEditorText(editor, 'educação superior enfrenta desafios')
+
+    expect(await screen.findByRole('button', { name: 'Sugerir melhorias' })).toBeInTheDocument()
+  })
+
+  it('não mostra o botão de sugerir melhorias sem seleção', async () => {
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    await screen.findByRole('textbox', { name: 'Editor do capítulo' })
+
+    expect(screen.queryByRole('button', { name: 'Sugerir melhorias' })).not.toBeInTheDocument()
+  })
+
+  it('envia POST correto para sugestões do trecho selecionado', async () => {
+    const user = userEvent.setup()
+    const postSpy = vi.spyOn(apiClient, 'post').mockResolvedValue({
+      summary: 'Resumo da seleção.',
+      issues: [],
+    })
+
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    const editor = await screen.findByRole('textbox', { name: 'Editor do capítulo' })
+    selectEditorText(editor, 'educação superior enfrenta desafios')
+    await user.click(await screen.findByRole('button', { name: 'Sugerir melhorias' }))
+
+    await waitFor(() => expect(postSpy).toHaveBeenCalledWith(
+      '/projects/project-1/chapters/chapter-1/ai/suggest-selection',
+      expect.objectContaining({
+        body: expect.objectContaining({
+          selectedText: 'educação superior enfrenta desafios',
+          selectionContextBefore: expect.any(String),
+          selectionContextAfter: expect.any(String),
+        }),
+      }),
+    ))
+  })
+
+  it('abre drawer de sugestões com issues, severidade e cópia individual', async () => {
+    const user = userEvent.setup()
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    vi.spyOn(aiService, 'suggestSelectionImprovements').mockResolvedValue({
+      summary: 'O trecho precisa de maior precisão conceitual.',
+      issues: [
+        {
+          id: 'issue-1',
+          type: 'Clareza',
+          severity: 'high',
+          comment: 'O argumento central aparece implícito.',
+          suggestion: 'Explicite o argumento central no início do período.',
+        },
+      ],
+    })
+
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    const editor = await screen.findByRole('textbox', { name: 'Editor do capítulo' })
+    selectEditorText(editor, 'educação superior enfrenta desafios')
+    await user.click(await screen.findByRole('button', { name: 'Sugerir melhorias' }))
+
+    expect(await screen.findByRole('heading', { name: 'Sugestões para o trecho' })).toBeInTheDocument()
+    expect(screen.getByText('O trecho precisa de maior precisão conceitual.')).toBeInTheDocument()
+    expect(screen.getByText('Clareza')).toBeInTheDocument()
+    expect(screen.getByText('Severidade Alta')).toBeInTheDocument()
+    expect(screen.getByText('O argumento central aparece implícito.')).toBeInTheDocument()
+    expect(screen.getByText('Explicite o argumento central no início do período.')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Copiar' }))
+    expect(writeText).toHaveBeenCalledWith('Explicite o argumento central no início do período.')
+    expect(await screen.findByRole('button', { name: 'Copiado' })).toBeInTheDocument()
+  })
+
+  it('exibe toast para erro 400 e quota nas sugestões do trecho', async () => {
+    const user = userEvent.setup()
+    const suggestionSpy = vi
+      .spyOn(aiService, 'suggestSelectionImprovements')
+      .mockRejectedValueOnce(new ApiClientError('Trecho inválido para análise', 400))
+      .mockRejectedValueOnce(new ApiClientError('Quota exceeded', 429))
+
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    const editor = await screen.findByRole('textbox', { name: 'Editor do capítulo' })
+    selectEditorText(editor, 'educação superior enfrenta desafios')
+    await user.click(await screen.findByRole('button', { name: 'Sugerir melhorias' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Trecho inválido para análise')
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sugerir melhorias' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: 'Sugerir melhorias' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Limite diário atingido')
+    expect(suggestionSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('exibe mensagem amigável para erro 404 nas sugestões do trecho', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(aiService, 'suggestSelectionImprovements').mockRejectedValue(
+      new ApiClientError('Not found', 404),
+    )
+
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    const editor = await screen.findByRole('textbox', { name: 'Editor do capítulo' })
+    selectEditorText(editor, 'educação superior enfrenta desafios')
+    await user.click(await screen.findByRole('button', { name: 'Sugerir melhorias' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Projeto ou capítulo não encontrado.')
+  })
+
+  it('bloqueia seleção curta no frontend antes de chamar a IA', async () => {
+    const user = userEvent.setup()
+    const suggestionSpy = vi.spyOn(aiService, 'suggestSelectionImprovements')
+
+    renderWithRouter([
+      { path: '/editor/:projectId/:nodeId', element: <EditorPage /> },
+    ], ['/editor/project-1/chapter-1'])
+
+    const editor = await screen.findByRole('textbox', { name: 'Editor do capítulo' })
+    selectEditorText(editor, 'A')
+    await user.click(await screen.findByRole('button', { name: 'Sugerir melhorias' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Seleção muito curta para gerar sugestões.')
+    expect(suggestionSpy).not.toHaveBeenCalled()
   })
 
   it('restaura o capítulo ativo pela rota após refresh', async () => {

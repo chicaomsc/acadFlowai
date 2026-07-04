@@ -41,6 +41,18 @@ app:
   gotenberg:
     url: ${GOTENBERG_URL:http://localhost:3000}
     timeout-seconds: ${GOTENBERG_TIMEOUT_SECONDS:30}
+  ai:
+    provider: ${AI_PROVIDER:MOCK}
+    claude:
+      api-key: ${CLAUDE_API_KEY:}
+      base-url: ${CLAUDE_BASE_URL:https://api.anthropic.com}
+      model-haiku: ${CLAUDE_MODEL_HAIKU:claude-haiku-4-5-20251001}
+      model-sonnet: ${CLAUDE_MODEL_SONNET:claude-sonnet-4-6}
+    quota:
+      free-daily: ${AI_QUOTA_FREE_DAILY:5}
+      free-monthly: ${AI_QUOTA_FREE_MONTHLY:50}
+      pro-daily: ${AI_QUOTA_PRO_DAILY:30}
+      pro-monthly: ${AI_QUOTA_PRO_MONTHLY:500}
   rate-limit:
     max-requests: ${RATE_LIMIT_MAX_REQUESTS:10}
     window-ms: ${RATE_LIMIT_WINDOW_MS:60000}

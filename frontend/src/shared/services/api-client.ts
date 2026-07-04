@@ -58,6 +58,16 @@ interface RequestOptions<TFallback> {
   query?: Record<string, string | number | undefined>
 }
 
+export class ApiClientError extends Error {
+  status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiClientError'
+    this.status = status
+  }
+}
+
 class ApiClient {
   isConfigured() {
     return Boolean(API_BASE_URL)
@@ -112,7 +122,7 @@ class ApiClient {
         }
       }
 
-      throw new Error(extractErrorMessage(payload, 'Não foi possível concluir a operação.'))
+      throw new ApiClientError(extractErrorMessage(payload, 'Não foi possível concluir a operação.'), response.status)
     }
 
     if (payload && typeof payload === 'object' && 'data' in payload) {

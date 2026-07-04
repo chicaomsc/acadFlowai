@@ -16,6 +16,18 @@ app:
   gotenberg:
     url: http://localhost:3000
     timeout-seconds: 5
+  ai:
+    provider: MOCK
+    claude:
+      api-key: test-api-key
+      base-url: http://localhost:9999
+      model-haiku: claude-haiku-4-5-20251001
+      model-sonnet: claude-sonnet-4-6
+    quota:
+      free-daily: 5
+      free-monthly: 50
+      pro-daily: 30
+      pro-monthly: 500
   rate-limit:
     max-requests: 1000
     window-ms: 60000
